@@ -147,7 +147,7 @@ nonisolated struct FilterSettings: Equatable, Sendable {
     var lens = LensEffectSettings()
     var rimLight = RimLightSettings()
     var volumetric = VolumetricLightSettings()
-    var volumetricBeam = VolumetricBeamSettings.remembered
+    var volumetricBeam = VolumetricBeamSettings()
     var curves = CurvesSettings()
     var exposure = ExposureSettings()
     var gradientMap = GradientMapSettings()
@@ -479,7 +479,7 @@ nonisolated enum PixelFilter {
             let toPixels = job.mapping.inverted()
             let frame = (job.canvas ?? extent.applying(job.mapping)).applying(toPixels)
             var beam = settings.volumetricBeam
-            if !job.fullQuality { beam.paths = 1; beam.lightSamples = 1 }
+            if !job.fullQuality { beam.quality = 1 }
             // The image's pixels to each of the document's: fewer for a smaller preview.
             let scale = 1 / sqrt(max(1e-12, abs(job.mapping.a * job.mapping.d - job.mapping.b * job.mapping.c)))
             image = try render(beam.apply(to: edges, center: CGPoint(x: frame.midX, y: frame.midY),
@@ -1277,9 +1277,6 @@ extension EditorSession {
             filterSettings = edit.settings
             filterSettings.fillExclusions = []
         }
-        // Volumetric Beam's are kept for next time, in a later use of the app too, once they're applied: Cancel leaves the
-        // last ones applied.
-        if edit.kind == .volumetricBeam { edit.settings.volumetricBeam.remember() }
         if edit.kind.repeatsAsLastFilter { lastFilter = edit.kind }
         isProjectBusy = true
         // The preview stays up until the result is on the layer, so the canvas never flashes the original.

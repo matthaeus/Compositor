@@ -32,7 +32,7 @@ struct VolumetricBeamTests {
     private func beams(_ image: CGImage, _ change: (inout VolumetricBeamSettings) -> Void) throws -> CGImage {
         var settings = FilterSettings()
         var beam = VolumetricBeamSettings()
-        beam.haze = 100; beam.intensity = 200; beam.reach = 400; beam.diffusion = 0; beam.bloom = 0; beam.lightSize = 0
+        beam.haze = 100; beam.intensity = 200; beam.length = 400; beam.diffusion = 0; beam.bloom = 0; beam.lightSize = 0
         change(&beam)
         settings.volumetricBeam = beam
         return try PixelFilter.run(FilterJob(kind: .volumetricBeam, image: image, settings: settings, scale: 1, selection: nil,
@@ -44,17 +44,14 @@ struct VolumetricBeamTests {
     @Test func settingsAreKeptInRange() {
         var settings = VolumetricBeamSettings()
         settings.angleAroundX = 120; settings.angleAroundY = -.nan
-        settings.distance = 50_000; settings.haze = 900; settings.diffusion = -3; settings.paths = 3.6
+        settings.distance = 50_000; settings.haze = 900; settings.diffusion = -3; settings.quality = 3.6
         settings.tint = AdjustmentColor(red: 2, green: 0, blue: 0)
-        settings.shoulder = 0.9; settings.whitePoint = 1
         let normalized = settings.normalized
         #expect(normalized.angleAroundX == VolumetricBeamSettings.angleRange.upperBound)
         #expect(normalized.angleAroundY.isFinite)
         #expect(normalized.distance == VolumetricBeamSettings.distanceRange.upperBound)
-        #expect(normalized.haze == 500 && normalized.diffusion == 0 && normalized.paths == 4)
+        #expect(normalized.haze == 500 && normalized.diffusion == 0 && normalized.quality == 4)
         #expect(normalized.tint == AdjustmentColor(red: 1, green: 1, blue: 1), "an impossible tint goes back to white")
-        #expect(normalized.whitePoint >= VolumetricBeamSettings.lowestWhitePoint(shoulder: 0.9),
-                "the white point stays far enough past the shoulder for the curve to bend: \(normalized.whitePoint)")
     }
 
     @Test func infinitelyFarStaysInfinitelyFar() {
@@ -83,8 +80,25 @@ struct VolumetricBeamTests {
         for (x, y, distance) in [(15.0, 0.0, 400.0), (30, -40, 1_000), (-60, 70, .infinity), (10, 20, 50), (-5, 3, 10_000)] {
             var settings = VolumetricBeamSettings()
             settings.angleAroundX = x; settings.angleAroundY = y; settings.distance = distance
-            let angles = settings.angles(seeing: settings.seen(center: center), center: center)
-            #expect(abs(angles.x - x) < 0.01 && abs(angles.y - y) < 0.01, "\(x), \(y) at \(distance): \(angles)")
+            let aimed = settings.aimed(seeing: settings.seen(center: center), center: center)
+            #expect(abs(aimed.x - x) < 0.01 && abs(aimed.y - y) < 0.01 && aimed.distance == distance,
+                    "\(x), \(y) at \(distance): \(aimed)")
+        }
+    }
+
+    /// A click farther out than the light can be seen from its distance takes it farther back, so it's seen there.
+    @Test func aimingPastWhatTheDistanceReachesTakesTheLightFarther() {
+        let center = CGPoint(x: 300, y: 200)
+        for point in [CGPoint(x: 1_200, y: 200), CGPoint(x: -500, y: -700), CGPoint(x: 300, y: 3_000), CGPoint(x: 30_000, y: 200)] {
+            var settings = VolumetricBeamSettings()
+            settings.distance = 100
+            let aimed = settings.aimed(seeing: point, center: center)
+            #expect(aimed.distance > 100, "\(point): \(aimed)")
+            settings.angleAroundX = aimed.x; settings.angleAroundY = aimed.y; settings.distance = aimed.distance
+            let seen = settings.seen(center: center)
+            // Past where even an infinitely far light leaning 85° is seen, it's as near as it gets.
+            let reachable = point.x < 20_000
+            #expect(!reachable || hypot(seen.x - point.x, seen.y - point.y) < 2, "\(point) seen at \(seen), \(aimed)")
         }
     }
 
@@ -116,28 +130,25 @@ struct VolumetricBeamTests {
     // MARK: The tone curve
 
     @Test func theToneCurveLeavesLightBelowTheShoulderAndBendsAbove() {
-        var settings = VolumetricBeamSettings()
-        settings.shoulder = 0.5; settings.whitePoint = 6
-        let tail = settings.tail
-        #expect(settings.toned(0.3, tail: tail) == 0.3)
-        #expect(abs(settings.toned(6, tail: tail) - (0.5 + 0.5 * 0.95)) < 0.001, "the white point is shown 95% of the way from the shoulder to full")
+        typealias Settings = VolumetricBeamSettings
+        #expect(Settings.shoulder == 0.5 && Settings.whitePoint == 4)
+        #expect(Settings.toned(0.3) == 0.3)
+        #expect(abs(Settings.toned(4) - (0.5 + 0.5 * 0.95)) < 0.001, "the white point is shown 95% of the way from the shoulder to full")
         var last = 0.0
         for step in 1...200 {
-            let shown = settings.toned(Double(step) / 10, tail: tail)
+            let shown = Settings.toned(Double(step) / 10)
             #expect(shown > last && shown < 1, "rises, never reaching full: \(shown) at \(Double(step) / 10)")
             last = shown
         }
-        settings.shoulder = 1
-        #expect(settings.toned(3, tail: settings.tail) == 1, "a shoulder at full clips")
     }
 
     @Test func highlightsTurnWhiteUnlessTheyKeepTheirColor() {
         var settings = VolumetricBeamSettings()
         let blue = SIMD3(0.1, 0.2, 4.0)
-        let white = settings.shown(blue, tail: settings.tail)
+        let white = settings.shown(blue)
         #expect(white.x > 0.3, "toward white: \(white)")
         settings.keepsColor = true
-        let kept = settings.shown(blue, tail: settings.tail)
+        let kept = settings.shown(blue)
         #expect(abs(kept.x / kept.z - 0.1 / 4) < 0.001, "the same color, dimmer: \(kept)")
     }
 

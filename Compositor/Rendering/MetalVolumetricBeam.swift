@@ -61,15 +61,14 @@ nonisolated final class MetalVolumetricBeam: @unchecked Sendable {
         /// how far diverted light goes between particles on average, in pixels.
         var divert: Float = 0
         var hop: Float = 1
-        /// How many random paths Diffusion's light is traced along at each step.
-        var paths: Float = 4
+        /// Quality: how many points on the light each step's rays come from, and how many random paths Diffusion's
+        /// light is traced along at each step.
+        var quality: Float = 1
         /// 1: bright light turns toward white (`VolumetricBeamSettings.keepsColor` off).
         var whitens: Float = 0
         /// The light's radius, in pixels: a disk facing the canvas. 0, a point. Infinitely far, a sun's: how far its rays
         /// lean from its middle's, per pixel they go in depth.
         var radius: Float = 0
-        /// How many points on the light each step's rays come from.
-        var lightSamples: Float = 1
         /// The tone curve: its shoulder, and how slowly it nears full past it (`VolumetricBeamSettings.tail`).
         var shoulder: Float = 1
         var tail: Float = 1
@@ -119,27 +118,26 @@ nonisolated final class MetalVolumetricBeam: @unchecked Sendable {
             parameters.slope = SIMD2(Float(way.x / way.z), Float(-way.y / way.z))
         }
         // The rays lose nothing on their way to the layer: the light's distance doesn't change how bright they are there.
-        // How much light the haze scatters toward the viewer for each pixel of beam it looks through: Reach doesn't
+        // How much light the haze scatters toward the viewer for each pixel of beam it looks through: Length doesn't
         // change it, only how far along the beams it goes on.
         parameters.strength = Float(settings.haze / 100 * settings.intensity / 100 * VolumetricBeamSettings.fullStrength
             / (scale * VolumetricBeamSettings.strengthLength))
-        parameters.reach = Float(max(1, scale * settings.reach))
-        // How many steps a line of sight takes at least, and the number Light Smoothness and Diffusion Smoothness count
+        parameters.reach = Float(max(1, scale * settings.length))
+        // How many steps a line of sight takes at least, and the number Quality counts
         // per: more steps, where the rays cross a lot of the layer, each take fewer.
         parameters.samples = 96
-        // Diffusion's share of a ray's light is diverted by the time it's gone Reach, evenly along the way: at 100% all
+        // Diffusion's share of a ray's light is diverted by the time it's gone Length, evenly along the way: at 100% all
         // of it. With more Diffusion the light bounces more, so it goes farther before it's seen.
         let diffusion = settings.diffusion / 100
         let hop = VolumetricBeamSettings.diffusionHop
         parameters.divert = Float(diffusion) / parameters.reach
         parameters.hop = Float(scale * (hop.lowerBound + diffusion * (hop.upperBound - hop.lowerBound)))
-        parameters.paths = Float(settings.paths)
+        parameters.quality = Float(settings.quality)
         parameters.whitens = settings.keepsColor ? 0 : 1
         // Infinitely far, a light is a sun, as big in the sky as Light Size is from the farthest Light Distance.
         parameters.radius = settings.isInfinitelyFar ? Float(settings.sunRadius) : Float(scale * settings.lightSize / 2)
-        parameters.lightSamples = Float(settings.lightSamples)
-        parameters.shoulder = Float(settings.shoulder)
-        parameters.tail = Float(settings.tail)
+        parameters.shoulder = Float(VolumetricBeamSettings.shoulder)
+        parameters.tail = Float(VolumetricBeamSettings.tail)
         let seen = settings.seen(center: center, scale: scale)
         parameters.seen = SIMD2(Float(seen.x), Float(seen.y))
         parameters.bloom = Float(settings.bloom / 100)
@@ -196,10 +194,9 @@ struct Parameters {
     float samples;
     float divert;
     float hop;
-    float paths;
+    float quality;
     float whitens;
     float radius;
-    float lightSamples;
     float shoulder;
     float tail;
     float bloom;
@@ -237,9 +234,8 @@ float3 toEncoded(float3 c) {
     return select(1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);
 }
 // How brightly light `brightness` times full is shown, as a share of full: as it is up to the tone curve's shoulder,
-// compressed more and more past it, never quite full (see `VolumetricBeamSettings`). A shoulder of 1 is a hard clip.
+// compressed more and more past it, never quite full (see `VolumetricBeamSettings`).
 float toned(float brightness, constant Parameters &p) {
-    if (p.shoulder >= 1.0) return min(brightness, 1.0);
     if (brightness <= p.shoulder) return brightness;
     float s = (brightness - p.shoulder) / (1.0 - p.shoulder);
     return p.shoulder + (1.0 - p.shoulder) * (1.0 - pow(1.0 + s / p.tail, -p.tail));
@@ -273,7 +269,7 @@ float3 shownOver(float3 painted, float3 added, constant Parameters &p) {
     return hue * shown;
 }
 // The share of a ray's light the haze has diverted off its path once it's gone `gone` past the layer, in step with how
-// far: Diffusion's share of it by Reach, and all of it by Reach over Diffusion. Or, with `off` false, the share it keeps.
+// far: Diffusion's share of it by Length, and all of it by Length over Diffusion. Or, with `off` false, the share it keeps.
 float diverted(float gone, constant Parameters &p, bool off) {
     float share = min(1.0, gone * p.divert);
     return off ? share : 1.0 - share;
@@ -376,9 +372,9 @@ kernel void volumetricBeam(texture2d<float, access::sample> layer [[texture(0)]]
     }
     int samples = int(clamp(crossed, p.samples, 1024.0));
     float du = parallel ? 0.0 : uFar / float(samples);
-    // Light Smoothness and Diffusion Smoothness count per `p.samples` steps: with more, each takes fewer, as many in all.
+    // Quality counts per `p.samples` steps: with more, each takes fewer, as many in all.
     float fewer = min(1.0, p.samples / float(samples));
-    int lightSamples = p.radius > 0.0 ? max(1, int(round(p.lightSamples * fewer))) : 1;
+    int lightSamples = p.radius > 0.0 ? max(1, int(round(p.quality * fewer))) : 1;
     float jitter = hash(here);
     float2 shift = float2(jitter, hash(here + 17.0));
     float2 diffusionShift = float2(hash(here + 31.0), hash(here + 47.0));
@@ -392,7 +388,7 @@ kernel void volumetricBeam(texture2d<float, access::sample> layer [[texture(0)]]
         float dd = parallel ? dFar / float(samples) : p.depth * du / ((1.0 - u) * (1.0 - u));
         float d = parallel ? (float(i) + jitter) * dd : t * p.depth;
         float2 seen = p.center + (here - p.center) * (p.viewer - d) / p.viewer;
-        // A Light Size light is a disk: each step's rays come from their own points on it (Light Smoothness of them),
+        // A Light Size light is a disk: each step's rays come from their own points on it (Quality of them),
         // spread over it evenly (the R2 sequence, shifted for each pixel), so the steps near the layer and far from it
         // each see all of it, and a beam's edge softens where only part of the light gets through. Each keeps what the
         // haze hasn't diverted off its path by now.
@@ -414,7 +410,7 @@ kernel void volumetricBeam(texture2d<float, access::sample> layer [[texture(0)]]
             float3 side = normalize(abs(along.z) < 0.9 ? cross(along, float3(0, 0, 1)) : cross(along, float3(1, 0, 0)));
             float3 other = cross(along, side);
             float3 gathered = float3(0);
-            int paths = max(1, int(round(p.paths * fewer)));
+            int paths = max(1, int(round(p.quality * fewer)));
             for (int k = 0; k < paths; k++) {
                 float a = random(uint2(here), uint(i), uint(k * 3));
                 float b = random(uint2(here), uint(i), uint(k * 3 + 1));
