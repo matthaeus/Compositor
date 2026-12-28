@@ -1,7 +1,6 @@
 import CoreGraphics
 import CoreImage
 import Metal
-import os
 import simd
 
 /// Volumetric Beam on the GPU (see `VolumetricBeamSettings`), in three dimensions: a point light behind the canvas sends
@@ -19,20 +18,6 @@ import simd
 nonisolated final class MetalVolumetricBeam: @unchecked Sendable {
     static let shared: MetalVolumetricBeam? = try? MetalVolumetricBeam()
 
-    /// Renders started before this count are abandoned: what of them is still to draw is skipped, so a full quality
-    /// preview no one will see doesn't hold up the rough ones a drag needs.
-    /// The GPU reads the count too, as it goes (`cancel`), so a render already running stops partway.
-    private static let renders = OSAllocatedUnfairLock(initialState: (started: UInt32(0), abandonedBefore: UInt32(0)))
-    static func abandonRenders() {
-        renders.withLock { state in
-            state.abandonedBefore = state.started
-            shared?.cancel.contents().storeBytes(of: state.started, as: UInt32.self)
-        }
-    }
-    fileprivate static func startRender() -> UInt32 { renders.withLock { $0.started += 1; return $0.started } }
-    fileprivate static func isAbandoned(_ render: UInt32) -> Bool { renders.withLock { render <= $0.abandonedBefore } }
-    /// `abandonedBefore`, where the GPU reads it.
-    let cancel: MTLBuffer
     let beams: MTLComputePipelineState
     let bloomSource: MTLComputePipelineState
 
@@ -77,8 +62,6 @@ nonisolated final class MetalVolumetricBeam: @unchecked Sendable {
         var bloom: Float = 0
         var spill: Float = 0
         var spillRadius: Float = 1
-        /// Which render this is, to stop it once it's abandoned.
-        var render: UInt32 = 0
         /// Beam Tint, the light's color, in linear light: each channel's share of the light that comes through.
         var tintRed: Float = 1
         var tintGreen: Float = 1
@@ -92,9 +75,6 @@ nonisolated final class MetalVolumetricBeam: @unchecked Sendable {
               let source = library.makeFunction(name: "bloomSource") else { throw ExportError.render }
         beams = try device.makeComputePipelineState(function: function)
         bloomSource = try device.makeComputePipelineState(function: source)
-        guard let cancel = device.makeBuffer(length: 4, options: .storageModeShared) else { throw ExportError.render }
-        cancel.contents().storeBytes(of: UInt32(0), as: UInt32.self)
-        self.cancel = cancel
     }
 
     /// `image` lit from behind, with the beams in front of it, premultiplied: each pixel of the layer glows with its own
@@ -150,16 +130,13 @@ nonisolated final class MetalVolumetricBeam: @unchecked Sendable {
         // brighter it is.
         parameters.spillRadius = Float(scale * max(VolumetricBeamSettings.smallestSpill, settings.seenRadius))
         parameters.spill = Float(settings.intensity / 100 * VolumetricBeamSettings.fullSpill)
-        let render = startRender()
-        parameters.render = render
         let data = withUnsafeBytes(of: parameters) { Data($0) }
         var glow = image
         if settings.bloom > 0 {
             // The layer's own light, brighter where the light is behind it, spread at a few sizes: a tight glow, a
             // wider one and a faint wide haze, as a lens blooms.
             let source = try VolumetricBeamKernel.apply(withExtent: image.extent, inputs: [image],
-                                                        arguments: ["parameters": data, "extent": image.extent, "bloomSource": true,
-                                                                    "render": render])
+                                                        arguments: ["parameters": data, "extent": image.extent, "bloomSource": true])
             glow = VolumetricBeamSettings.bloomSpreads.map { spread, weight in
                 source.clampedToExtent()
                     .applyingGaussianBlur(sigma: Double(scale) * spread)
@@ -171,7 +148,7 @@ nonisolated final class MetalVolumetricBeam: @unchecked Sendable {
             .cropped(to: image.extent)
         }
         return try VolumetricBeamKernel.apply(withExtent: image.extent, inputs: [image, glow],
-                                              arguments: ["parameters": data, "extent": image.extent, "render": render])
+                                              arguments: ["parameters": data, "extent": image.extent])
     }
 
     // Compiled at launch by the system's Metal compiler, as the brush's is.
@@ -202,16 +179,10 @@ struct Parameters {
     float bloom;
     float spill;
     float spillRadius;
-    uint render;
     float tintRed;
     float tintGreen;
     float tintBlue;
 };
-
-// Whether this render has been abandoned, read as it goes: a drag no longer wants it.
-bool abandoned(constant Parameters &p, device atomic_uint *cancel) {
-    return p.render <= atomic_load_explicit(cancel, memory_order_relaxed);
-}
 
 // How strongly the haze scatters light onward rather than every way (Henyey–Greenstein's g).
 constant float onward = 0.6;
@@ -328,9 +299,8 @@ float2 onLight(constant Parameters &p, int index, float2 shift) {
 kernel void bloomSource(texture2d<float, access::sample> layer [[texture(0)]],
                         texture2d<float, access::write> result [[texture(1)]],
                         constant Parameters &p [[buffer(0)]],
-                        device atomic_uint *cancel [[buffer(1)]],
                         uint2 pixel [[thread_position_in_grid]]) {
-    if (pixel.x >= result.get_width() || pixel.y >= result.get_height() || abandoned(p, cancel)) return;
+    if (pixel.x >= result.get_width() || pixel.y >= result.get_height()) return;
     constexpr sampler exact(coord::pixel, filter::linear, address::clamp_to_zero);
     float2 here = float2(pixel) + 0.5 + p.origin;
     float4 painted = layer.sample(exact, here - p.inputOrigin);
@@ -343,9 +313,8 @@ kernel void volumetricBeam(texture2d<float, access::sample> layer [[texture(0)]]
                            texture2d<float, access::write> result [[texture(1)]],
                            texture2d<float, access::sample> glow [[texture(2)]],
                            constant Parameters &p [[buffer(0)]],
-                           device atomic_uint *cancel [[buffer(1)]],
                            uint2 pixel [[thread_position_in_grid]]) {
-    if (pixel.x >= result.get_width() || pixel.y >= result.get_height() || abandoned(p, cancel)) return;
+    if (pixel.x >= result.get_width() || pixel.y >= result.get_height()) return;
     float2 here = float2(pixel) + 0.5 + p.origin;
     // Out to just short of the viewer, or to where the rays have long faded. The steps are spread evenly in `u`, from 0
     // at the canvas toward 1 far out, rather than evenly in depth: a ray from a light close behind runs nearly flat
@@ -380,8 +349,6 @@ kernel void volumetricBeam(texture2d<float, access::sample> layer [[texture(0)]]
     float2 diffusionShift = float2(hash(here + 31.0), hash(here + 47.0));
     float3 sum = float3(0);
     for (int i = 0; i < samples && p.strength > 0.0; i++) {
-        // Abandoned partway, the rest isn't worth drawing.
-        if ((i & 31) == 31 && abandoned(p, cancel)) return;
         float u = (float(i) + jitter) * du;
         float t = u / (1.0 - u);
         // The depth this step covers along the line of sight.
@@ -470,8 +437,6 @@ final class VolumetricBeamKernel: CIImageProcessorKernel {
               let extent = arguments?["extent"] as? CGRect,
               let data = arguments?["parameters"] as? Data, data.count >= MemoryLayout<MetalVolumetricBeam.Parameters>.size,
               let encoder = command.makeComputeCommandEncoder() else { throw ExportError.render }
-        // Abandoned: nothing more of it is drawn; it's thrown away.
-        if let render = arguments?["render"] as? UInt32, MetalVolumetricBeam.isAbandoned(render) { encoder.endEncoding(); return }
         var parameters = data.withUnsafeBytes { $0.loadUnaligned(as: MetalVolumetricBeam.Parameters.self) }
         // Core Image hands over textures with their first row at the top of their region; the image's rows run down
         // from its extent's top.
@@ -488,7 +453,6 @@ final class VolumetricBeamKernel: CIImageProcessorKernel {
             encoder.setTexture(glowTexture, index: 2)
         }
         encoder.setBytes(&parameters, length: MemoryLayout<MetalVolumetricBeam.Parameters>.stride, index: 0)
-        encoder.setBuffer(gpu.cancel, offset: 0, index: 1)
         encoder.dispatchThreads(MTLSize(width: destination.width, height: destination.height, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
         encoder.endEncoding()

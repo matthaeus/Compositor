@@ -248,7 +248,7 @@ nonisolated struct FilterJob: @unchecked Sendable {
     var canvasSides: LayerSides = []
     /// Canvas-space origin used by live adjustment layers so partial redraws keep one noise field.
     var noiseOrigin: CGPoint = .zero
-    /// Volumetric Beam: false for a preview that isn't at full quality, which traces Diffusion along one path a step.
+    /// Volumetric Beam: false for its preview, which traces Diffusion along one path a step.
     var fullQuality = true
     /// A 16-bit layer's pixels, for a filter that works in Core Image (`FilterKind.runsAtSixteenBits`): rendered at 16 bits.
     var sixteenBit = false
@@ -679,14 +679,6 @@ final class FilterEdit {
     private(set) var canvasSides: LayerSides = []
     var settings: FilterSettings
     var preview = true
-    /// Volumetric Beam's preview at full size, with Diffusion traced along every path, as OK makes it. Off, it's made
-    /// on a copy no larger than `beamPreviewLimit`, along one path a step.
-    private(set) var fullQualityPreview = false
-    /// The mouse is down and dragging, placing the light or moving a slider: the preview drops to its rough quality,
-    /// even with Full Quality Preview on, so it keeps up, and goes back to full quality on release.
-    private(set) var interacting = false
-    /// Whether the preview is made as OK makes it, just now.
-    var previewsFullQuality: Bool { fullQualityPreview && !interacting }
     var committing = false
     var previewError: String?
     var preparing = false
@@ -819,16 +811,7 @@ final class FilterEdit {
     /// doesn't rebuild anything.
     func growForBlur() throws { try grow(by: Self.blurMargin(kind, settings)) }
 
-    /// Volumetric Beam's room: the whole canvas, as the beams fanning out toward the viewer may reach anywhere on it.
-    /// A layer too small for that grid (one scaled up a long way) gets a quarter of its longer side on each side instead.
-    func growForBeams(canvas: CGRect) throws {
-        let toPixels = BrushRaster.pixelToDocument(transform, width: original.image.width, height: original.image.height).inverted()
-        do { try grow(to: canvas.applying(toPixels).integral) } catch {
-            try grow(by: CGFloat(max(original.image.width, original.image.height)) / 4)
-        }
-    }
-
-    private func grow(by margin: CGFloat) throws {
+    func grow(by margin: CGFloat) throws {
         guard margin > grownMargin else { return }
         let bounds = CGRect(x: 0, y: 0, width: original.image.width, height: original.image.height)
         let room = margin.rounded(.up)
@@ -843,7 +826,7 @@ final class FilterEdit {
     }
 
     /// The layer's pixels drawn into a grid covering `extent` (layer pixels), with the transform that places it.
-    private func grow(to extent: CGRect) throws {
+    func grow(to extent: CGRect) throws {
         let bounds = CGRect(x: 0, y: 0, width: original.image.width, height: original.image.height)
         let target = bounds.union(extent).integral
         guard target != bounds else { return }
@@ -869,17 +852,15 @@ final class FilterEdit {
 
     /// What the filter and its preview read: the full-size grid, and a copy no larger than `previewLimit` for
     /// everything but the filters that must be made at full size.
-    private static func prepared(kind: FilterKind, from source: CGImage, placed: LayerTransform, fullQuality: Bool = false) throws
+    private static func prepared(kind: FilterKind, from source: CGImage, placed: LayerTransform) throws
         -> (mapping: CGAffineTransform, previewSource: CGImage, previewScale: CGFloat, previewMapping: CGAffineTransform) {
         let mapping = BrushRaster.pixelToDocument(placed, width: source.width, height: source.height)
         // Camera Raw keeps native detail throughout slider drags. Pixel patterns need full-size previews
-        // so their spacing and placement match what OK makes. Volumetric Beam has its own limit, and full size when
-        // Full Quality Preview is on.
+        // so their spacing and placement match what OK makes. Volumetric Beam has its own limit.
         let fullSize: [FilterKind] = [.cameraRaw, .addNoise, .grain, .dither, .retroPrint, .scanlines,
                                       .pixelate, .contentAwareFill, .removeBackground]
         let limit = kind == .volumetricBeam ? beamPreviewLimit : previewLimit
-        let factor = fullSize.contains(kind) || (kind == .volumetricBeam && fullQuality)
-            ? 1 : min(1, limit / CGFloat(max(source.width, source.height)))
+        let factor = fullSize.contains(kind) ? 1 : min(1, limit / CGFloat(max(source.width, source.height)))
         guard factor < 1 else { return (mapping, source, 1, mapping) }
         let w = max(1, Int(CGFloat(source.width) * factor)), h = max(1, Int(CGFloat(source.height) * factor))
         let context = try BrushRaster.context(width: w, height: h, mask: false)
@@ -888,22 +869,8 @@ final class FilterEdit {
         return (mapping, small, CGFloat(w) / CGFloat(source.width),
                 BrushRaster.pixelToDocument(placed, width: w, height: h))
     }
-    /// Volumetric Beam's Full Quality Preview: the preview's source made again at the size it needs.
-    func setFullQualityPreview(_ on: Bool) throws {
-        guard on != fullQualityPreview else { return }
-        let was = previewsFullQuality
-        fullQualityPreview = on
-        if previewsFullQuality != was { try prepare(from: grownImage ?? original.image, placed: grownTransform ?? transform) }
-    }
-    /// Volumetric Beam's drags: see `interacting`.
-    func setInteracting(_ on: Bool) throws {
-        guard on != interacting else { return }
-        let was = previewsFullQuality
-        interacting = on
-        if previewsFullQuality != was { try prepare(from: grownImage ?? original.image, placed: grownTransform ?? transform) }
-    }
     private func prepare(from source: CGImage, placed: LayerTransform) throws {
-        let ready = try Self.prepared(kind: kind, from: source, placed: placed, fullQuality: previewsFullQuality)
+        let ready = try Self.prepared(kind: kind, from: source, placed: placed)
         mapping = ready.mapping
         previewSource = ready.previewSource
         previewScale = ready.previewScale
@@ -944,7 +911,7 @@ final class FilterEdit {
                             mapping: previewMapping, seed: seed)
         job.canvas = canvas
         job.canvasSides = canvasSides
-        job.fullQuality = kind != .volumetricBeam || previewsFullQuality
+        job.fullQuality = kind != .volumetricBeam
         job.cameraRawClipping = cameraRawClipping
         job.showsShadowClipping = showsShadowClipping
         job.showsHighlightClipping = showsHighlightClipping

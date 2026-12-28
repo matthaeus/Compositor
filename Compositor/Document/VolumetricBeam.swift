@@ -238,26 +238,33 @@ extension EditorSession {
         updateFilter(settings, preview: edit.preview)
     }
 
-    /// Volumetric Beam's Full Quality Preview: the preview at full size and quality, as OK makes it.
-    /// The mouse is dragging, or has let go: a Full Quality Preview drops to rough quality while it drags.
-    func setVolumetricBeamInteracting(_ on: Bool) {
-        guard let edit = filterEdit, edit.kind == .volumetricBeam, !edit.committing, edit.interacting != on else { return }
-        let changes = edit.fullQualityPreview
-        do { try edit.setInteracting(on) } catch { brushError = error.localizedDescription; return }
-        guard changes else { return }
-        if on {
-            // A full quality render still under way would hold up the drag's rough previews, which wait for it: it's
-            // dropped, and what's left of it skipped.
-            edit.previewTask?.cancel()
-            edit.previewTask = nil
-            MetalVolumetricBeam.abandonRenders()
-        }
-        updateFilter(edit.settings, preview: edit.preview)
+    /// Opens the app's color picker on Volumetric Beam's tint.
+    func openVolumetricBeamTintPicker() {
+        guard canEditPalette, colorPicker == nil, let edit = filterEdit, edit.kind == .volumetricBeam, !edit.committing else { return }
+        let value = edit.settings.volumetricBeam.tint
+        colorPicker = ColorPickerState(target: .volumetricBeam, original: PaletteColor(red: value.red, green: value.green, blue: value.blue))
     }
-
-    func setVolumetricBeamFullQualityPreview(_ on: Bool) {
+    func previewVolumetricBeamTint() {
+        guard let colorPicker, case .volumetricBeam = colorPicker.target else { return }
+        setVolumetricBeamTint(colorPicker.color)
+    }
+    /// The tint as the color picker has it, or as it was before it opened (`closeColorPicker`).
+    func setVolumetricBeamTint(_ color: PaletteColor) {
         guard let edit = filterEdit, edit.kind == .volumetricBeam, !edit.committing else { return }
-        do { try edit.setFullQualityPreview(on) } catch { brushError = error.localizedDescription; return }
-        updateFilter(edit.settings, preview: edit.preview)
+        var settings = edit.settings
+        settings.volumetricBeam.tint = AdjustmentColor(color)
+        guard settings != edit.settings else { return }
+        updateFilter(settings, preview: edit.preview)
+    }
+}
+
+extension FilterEdit {
+    /// Volumetric Beam's room: the whole canvas, as the beams fanning out toward the viewer may reach anywhere on it.
+    /// A layer too small for that grid (one scaled up a long way) gets a quarter of its longer side on each side instead.
+    func growForBeams(canvas: CGRect) throws {
+        let toPixels = BrushRaster.pixelToDocument(transform, width: original.image.width, height: original.image.height).inverted()
+        do { try grow(to: canvas.applying(toPixels).integral) } catch {
+            try grow(by: CGFloat(max(original.image.width, original.image.height)) / 4)
+        }
     }
 }
